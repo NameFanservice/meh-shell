@@ -1,4 +1,11 @@
+#include <ctype.h>
+#include <errno.h>
+#include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 typedef struct User_input {
   char *string;
@@ -48,51 +55,170 @@ typedef struct Split_input {
   int status;
 } split_input;
 
+typedef enum { QUOTE_NONE, QUOTE_SINGLE, QUOTE_DOUBLE } Quote_state;
+
 split_input meh_split(char *string) {
-  char **arguments = NULL;
-  size_t count = 0;
-  size_t position_start = 0;
-  size_t position_end = 0;
-  while (string[position_start] != '\0') {
-    if (isspace((unsigned char)string[position_start])) {
-      position_start++;
+  char **argument = NULL;
+  int arg_count = 0;
+  size_t index = 0;
+  Quote_state qstate = QUOTE_NONE;
+  bool slash = false;
+  bool buffer_in = false;
+  int buffer_length = 0;
+  int buffer_capacity = 128;
+  char *arg_buffer = malloc(buffer_capacity * sizeof(char));
+  if (arg_buffer == NULL) {
+    fprintf(stderr, "Allocation error: %s\n", strerror(errno));
+    return (split_input){.argv = NULL, .status = 1};
+  }
+
+  while (string[index] != '\0') {
+    if (buffer_length + 1 >= buffer_capacity) {
+      buffer_capacity *= 2;
+      char *new_buf = realloc(arg_buffer, buffer_capacity * sizeof(char));
+      if (new_buf == NULL) {
+        fprintf(stderr, "Allocation error: %s\n", strerror(errno));
+        for (int i = 0; i < arg_count; i++) {
+          free(argument[i]);
+        }
+        free(argument);
+        free(arg_buffer);
+        return (split_input){.argv = NULL, .status = 1};
+      }
+      arg_buffer = new_buf;
+    }
+
+    char c = string[index];
+
+    if (slash == true) {
+      arg_buffer[buffer_length] = c;
+      buffer_length++;
+      buffer_in = true;
+      slash = false;
+      index++;
       continue;
     }
-    else {
-      position_end = position_start + 1;
-      while(!isspace((unsigned char)string[position_end]) && string[position_end] != '\0') {
-        position_end++;
+    if (qstate == QUOTE_SINGLE) {
+      if (c == '\'') {
+        qstate = QUOTE_NONE;
+      } else {
+        arg_buffer[buffer_length++] = c;
+        buffer_in = true;
       }
-      char *argument = malloc(sizeof(char) * (position_end - position_start + 1));
-      if (argument == NULL) {
-        fprintf(stderr, "Allocation error: %s\n", strerror(errno));
-        for (size_t i = 0; i < count; ++i) {
-          free(arguments[i]);
-        }
-        free(arguments);
-        return (split_input){.argv = NULL, .status = 1};
-      }
-      memcpy(argument, string + position_start, position_end - position_start);
-      argument[position_end - position_start] = '\0';
-      char **tmp = realloc(arguments, sizeof(char *) * (2 + count));
-      if (tmp == NULL) {
-        fprintf(stderr, "Allocation error: %s\n", strerror(errno));
-        for (size_t i = 0; i < count; ++i) {
-          free(arguments[i]);
-        }
-        free(arguments);
-        free(argument);
-        return (split_input){.argv = NULL, .status = 1};
-      }
-      tmp[count] = argument;
-      tmp[count+1] = NULL;
-      arguments = tmp;
-      argument = NULL;
-      count++;
-      position_start = position_end;
+      index++;
+      continue;
     }
+    if (qstate == QUOTE_DOUBLE) {
+      if (c == '\\') {
+        slash = true;
+      } else if (c == '"') {
+        qstate = QUOTE_NONE;
+      } else {
+        arg_buffer[buffer_length++] = c;
+        buffer_in = true;
+      }
+      index++;
+      continue;
+    }
+    if (qstate == QUOTE_NONE) {
+      if (c == '\\') {
+        slash = true;
+        buffer_in = true;
+      } else if (c == '\'') {
+        qstate = QUOTE_SINGLE;
+        buffer_in = true;
+      } else if (c == '"') {
+        qstate = QUOTE_DOUBLE;
+        buffer_in = true;
+      } else if (isspace((unsigned char)c)) {
+        if (buffer_in == true) {
+          arg_buffer[buffer_length] = '\0';
+          char **tmp = realloc(argument, sizeof(char *) * (2 + arg_count));
+          if (tmp == NULL) {
+            fprintf(stderr, "Allocation error\n");
+            for (int i = 0; i < arg_count; i++) {
+              free(argument[i]);
+            }
+            free(argument);
+            free(arg_buffer);
+            return (split_input){.argv = NULL, .status = 1};
+          }
+          argument = tmp;
+          argument[arg_count] = arg_buffer;
+          arg_count++;
+          argument[arg_count] = NULL;
+          arg_buffer = NULL;
+          buffer_length = 0;
+          buffer_in = false;
+          buffer_capacity = 128;
+          arg_buffer = malloc(buffer_capacity * sizeof(char));
+          if (arg_buffer == NULL) {
+            fprintf(stderr, "Allocation error\n");
+            for (int i = 0; i < arg_count; i++) {
+              free(argument[i]);
+            }
+            free(argument);
+            return (split_input){.argv = NULL, .status = 1};
+          }
+        }
+      } else {
+        arg_buffer[buffer_length] = c;
+        buffer_length++;
+        buffer_in = true;
+      }
+    }
+    index++;
   }
-  return (split_input){.argv = arguments, .status = 0};
+  if (slash == true || qstate != QUOTE_NONE) {
+    fprintf(stderr, "Wrong Syntax\n");
+    for (int i = 0; i < arg_count; i++) {
+      free(argument[i]);
+    }
+    free(argument);
+    free(arg_buffer);
+    return (split_input){.argv = NULL, .status = 2};
+  }
+  if (buffer_in == true) {
+    arg_buffer[buffer_length] = '\0';
+    char **tmp = realloc(argument, sizeof(char *) * (2 + arg_count));
+    if (tmp == NULL) {
+      fprintf(stderr, "Allocation error\n");
+      for (int i = 0; i < arg_count; i++) {
+        free(argument[i]);
+      }
+      free(argument);
+      free(arg_buffer);
+      return (split_input){.argv = NULL, .status = 1};
+    }
+    argument = tmp;
+    argument[arg_count] = arg_buffer;
+    argument[arg_count + 1] = NULL;
+  } else {
+    free(arg_buffer);
+  }
+  return (split_input){.argv = argument, .status = 0};
+}
+
+int meh_launch(char **args) {
+  pid_t pid, wpid;
+  int status;
+
+  pid = fork();
+  if (pid == 0) {
+    if (execvp(args[0], args) == -1) {
+      perror("meh");
+    }
+    exit(EXIT_FAILURE);
+  } else if (pid < 0) {
+    perror("meh");
+  } else {
+    do {
+      wpid = waitpid(pid, &status, WUNTRACED);
+    } while (!WIFEXITED(status) && !WIFSIGNALED(status));
+    (void)wpid;
+  }
+
+  return 1;
 }
 
 int meh_loop(void) {
@@ -111,6 +237,7 @@ int meh_loop(void) {
         return 0;
       }
     }
+
     args = meh_split(line_read.string);
     if (args.argv == NULL && args.status == 0) {
       free(line_read.string);
@@ -119,10 +246,18 @@ int meh_loop(void) {
       continue;
     }
     if (args.status == 1) {
-      free(line_read.string);     
+      free(line_read.string);
       return 1;
     }
+    if (args.status == 2) {
+      free(line_read.string);
+      line_read.string = NULL;
+      status = 1;
+      continue;
+    }
+
     status = meh_launch(args.argv);
+
     free(line_read.string);
     size_t count = 0;
     while (args.argv[count] != NULL) {
