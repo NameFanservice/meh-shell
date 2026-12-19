@@ -208,17 +208,78 @@ int meh_launch(char **args) {
     if (execvp(args[0], args) == -1) {
       perror("meh");
     }
-    exit(EXIT_FAILURE);
+    _exit(EXIT_FAILURE);
   } else if (pid < 0) {
     perror("meh");
   } else {
-    do {
-      wpid = waitpid(pid, &status, WUNTRACED);
-    } while (!WIFEXITED(status) && !WIFSIGNALED(status));
-    (void)wpid;
+    while (true) {
+      wpid = waitpid(pid, &status, 0);
+      if (wpid == -1) {
+        if (errno == EINTR) {
+          continue;
+        }
+        perror("waitpid");
+        return 1;
+      }
+      if (WIFEXITED(status) || WIFSIGNALED(status)) {
+        break;
+      }
+    }
+  }
+  return 1;
+}
+
+int meh_cd(char **args) {
+  const char *target = args[1];
+
+  if (target == NULL) {
+    target = getenv("HOME");
+    if (target == NULL || target[0] == '\0') {
+      fprintf(stderr, "meh: cd: HOME not set\n");
+      return 1;
+    }
+  }
+
+  if (chdir(target) != 0) {
+    perror("meh: cd");
   }
 
   return 1;
+}
+
+extern const char *builtin_names[];
+int meh_builtin_count(void);
+
+int meh_help(char **args) {
+  (void)args;
+
+  printf("Meh shell\n");
+  printf("Type external commands or built-ins and press Enter.\n");
+  printf("Built-in commands:\n");
+
+  for (int i = 0; i < meh_builtin_count(); ++i) {
+    printf("  %s\n", builtin_names[i]);
+  }
+
+  return 1;
+}
+
+int meh_exit(char **args) {
+  (void)args;
+  return 0;
+}
+
+const char *builtin_names[] = {"cd", "help", "exit"};
+int meh_builtin_count(void) { return sizeof(builtin_names) / sizeof(char *); }
+int (*builtin_func[])(char **) = {&meh_cd, &meh_help, &meh_exit};
+
+int meh_exec(char **args) {
+  for (int i = 0; i < meh_builtin_count(); ++i) {
+    if (strcmp(args[0], builtin_names[i]) == 0) {
+      return builtin_func[i](args);
+    }
+  }
+  return meh_launch(args);
 }
 
 int meh_loop(void) {
@@ -228,12 +289,14 @@ int meh_loop(void) {
 
   do {
     printf("Meh: ");
+    fflush(stdout);
     line_read = meh_read();
     if (line_read.string == NULL) {
       if (line_read.status == 1) {
         return 1;
       }
       if (line_read.status == -1) {
+        putchar('\n');
         return 0;
       }
     }
@@ -256,9 +319,10 @@ int meh_loop(void) {
       continue;
     }
 
-    status = meh_launch(args.argv);
+    status = meh_exec(args.argv);
 
     free(line_read.string);
+    line_read.string = NULL;
     size_t count = 0;
     while (args.argv[count] != NULL) {
       free(args.argv[count]);
@@ -266,10 +330,10 @@ int meh_loop(void) {
     }
     free(args.argv);
   } while (status);
-  return status;
+  return 0;
 }
 
-int main(int argc, char **argv) {
+int main() {
   // load config files
 
   int check_status;
